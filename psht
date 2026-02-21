@@ -1,0 +1,435 @@
+// blueprint.lua simple bot hider - Connections page edition
+(async function() {
+  if (window.__ANTI_BOT_GUI__) return;
+  window.__ANTI_BOT_GUI__ = true;
+
+  const CONFIG = {
+    maxAgeDays: 1,
+    declineZeroFriends: true,
+    autoCheck: false,
+    alwaysWatching: false,
+    autoHide: false,
+    scanIntervalMs: 3000,
+    delayMs: 700
+  };
+
+  const hiddenLog = [];
+  const hiddenElements = new Map(); // userId -> DOM element
+
+  async function getUserData(userId) {
+    const u = await fetch(`https://users.roblox.com/v1/users/${userId}`);
+    if (!u.ok) return null;
+    const user = await u.json();
+
+    const created = new Date(user.created);
+    const ageDays = (Date.now() - created) / 86400000;
+
+    let friends = 0;
+    const f = await fetch(
+      `https://friends.roblox.com/v1/users/${userId}/friends/count`
+    );
+    if (f.ok) friends = (await f.json()).count || 0;
+
+    return {
+      id: userId,
+      name: user.name,
+      ageDays,
+      friends
+    };
+  }
+
+  // ─── CORE: find the full card element for a given userId ───────────────────
+  function findCardForUser(userId) {
+    // Strategy 1: data attributes with userId
+    const byData = document.querySelector(
+      `[data-userid="${userId}"], [data-user-id="${userId}"], [data-id="${userId}"]`
+    );
+    if (byData) return findRootCard(byData);
+
+    // Strategy 2: any anchor or element whose href/text matches the userId
+    const allAnchors = [...document.querySelectorAll('a')];
+    for (const a of allAnchors) {
+      if (a.href && a.href.includes(`/users/${userId}`)) {
+        return findRootCard(a);
+      }
+    }
+
+    // Strategy 3: scan all elements whose textContent contains the userId
+    // (some pages render userId in hidden spans)
+    const allEls = [...document.querySelectorAll('[data-testid], [class*="request"], [class*="Request"], [class*="friend"], [class*="Friend"], [class*="connection"], [class*="Connection"]')];
+    for (const el of allEls) {
+      if (el.textContent.includes(userId)) return el;
+    }
+
+    return null;
+  }
+
+  // Walk UP the DOM from a seed element to find the outermost "card" container
+  function findRootCard(seed) {
+    let el = seed;
+    let best = seed;
+
+    for (let i = 0; i < 12; i++) {
+      if (!el.parentElement) break;
+      el = el.parentElement;
+
+      const tag = el.tagName?.toLowerCase();
+      const cls = [...(el.classList || [])].join(' ').toLowerCase();
+
+      // Stop if we hit the document body or a known layout root
+      if (tag === 'body' || tag === 'html' || tag === 'main' || tag === 'section') break;
+
+      // A <li> is almost always a single card
+      if (tag === 'li') { best = el; break; }
+
+      // Class-based card detection
+      if (/request|friend|connection|card|item|tile|row|entry|user/.test(cls)) {
+        best = el;
+      }
+    }
+
+    return best;
+  }
+
+  function hideUser(userId, data) {
+    if (hiddenElements.has(userId)) return true;
+
+    const card = findCardForUser(String(userId));
+    if (!card) {
+      console.log(`⚠️ Card not found for ${data.name} (${userId})`);
+      return false;
+    }
+
+    // Store and hide
+    card.dataset.antiBotHidden = 'true';
+    card.dataset.antiBotOriginalDisplay = card.style.display || '';
+    card.style.setProperty('display', 'none', 'important');
+    hiddenElements.set(String(userId), card);
+    console.log(`👻 Hidden card for: ${data.name}`);
+    return true;
+  }
+
+  function showUser(userId) {
+    const id = String(userId);
+    const el = hiddenElements.get(id);
+    if (!el) return false;
+    el.style.display = el.dataset.antiBotOriginalDisplay || '';
+    el.removeAttribute('data-anti-bot-hidden');
+    hiddenElements.delete(id);
+    const idx = hiddenLog.findIndex(d => String(d.id) === id);
+    if (idx >= 0) hiddenLog.splice(idx, 1);
+    updateHiddenTab();
+    return true;
+  }
+
+  // ─── Get user IDs from the page ────────────────────────────────────────────
+  function getUserIdsFromPage() {
+    const ids = new Set();
+
+    // From hrefs
+    document.querySelectorAll('a[href*="/users/"]').forEach(a => {
+      const m = a.href.match(/\/users\/(\d+)/);
+      if (m) ids.add(m[1]);
+    });
+
+    // From data attributes
+    document.querySelectorAll('[data-userid],[data-user-id],[data-id]').forEach(el => {
+      const v = el.dataset.userid || el.dataset.userId || el.dataset.id;
+      if (v && /^\d+$/.test(v)) ids.add(v);
+    });
+
+    return [...ids];
+  }
+
+  let running = false;
+  let lastScanCount = 0;
+  let previousUserIds = [];
+
+  async function scanOnce() {
+    if (running) return;
+    running = true;
+
+    const ids = getUserIdsFromPage();
+    let hiddenThisScan = 0;
+
+    console.log(`🔍 Scan started - Found ${ids.length} users on page`);
+
+    if (CONFIG.autoHide) {
+      const newIds = ids.filter(id => !previousUserIds.includes(id));
+      if (newIds.length > 0) console.log(`⚡ NEW USERS: ${newIds.length}`);
+
+      const results = await Promise.all(newIds.map(async (id) => {
+        const data = await getUserData(id);
+        if (!data) return null;
+        const isBot =
+          data.ageDays < CONFIG.maxAgeDays ||
+          (CONFIG.declineZeroFriends && data.friends === 0);
+        if (!isBot) return null;
+        console.log(`🤖 Bot: ${data.name} | Age: ${data.ageDays.toFixed(2)}d | Friends: ${data.friends}`);
+        const ok = hideUser(id, data);
+        return ok ? { success: true, data } : null;
+      }));
+
+      hiddenThisScan = results.filter(r => r?.success).length;
+      results.forEach(r => {
+        if (!r?.success) return;
+        const data = r.data;
+        const idx = hiddenLog.findIndex(d => d.id === data.id);
+        const entry = { ...data, time: new Date().toLocaleTimeString(), hiddenCount: idx >= 0 ? (hiddenLog[idx].hiddenCount || 1) + 1 : 1 };
+        if (idx >= 0) hiddenLog[idx] = entry; else hiddenLog.push(entry);
+      });
+
+      previousUserIds = ids;
+      updateHiddenTab();
+    } else {
+      for (const id of ids) {
+        const data = await getUserData(id);
+        if (!data) { console.log(`❌ No data for ${id}`); continue; }
+
+        const isBot =
+          data.ageDays < CONFIG.maxAgeDays ||
+          (CONFIG.declineZeroFriends && data.friends === 0);
+
+        if (isBot) {
+          console.log(`🤖 Bot: ${data.name} (Age: ${data.ageDays.toFixed(2)}d, Friends: ${data.friends})`);
+          if (hideUser(id, data)) {
+            hiddenThisScan++;
+            const idx = hiddenLog.findIndex(d => d.id === id);
+            const entry = { ...data, time: new Date().toLocaleTimeString(), hiddenCount: idx >= 0 ? (hiddenLog[idx].hiddenCount || 1) + 1 : 1 };
+            if (idx >= 0) hiddenLog[idx] = entry; else hiddenLog.push(entry);
+            updateHiddenTab();
+          }
+        }
+        await new Promise(r => setTimeout(r, CONFIG.delayMs));
+      }
+    }
+
+    console.log(`✨ Scan done - Hidden ${hiddenThisScan} bots`);
+    lastScanCount = hiddenThisScan;
+    running = false;
+    if (CONFIG.alwaysWatching) updateWatchingStatus();
+  }
+
+  let watchInterval = null;
+  function startWatching() { if (!watchInterval) watchInterval = setInterval(scanOnce, CONFIG.scanIntervalMs); }
+  function stopWatching() { if (watchInterval) { clearInterval(watchInterval); watchInterval = null; } }
+  function restartWatching() { if (CONFIG.alwaysWatching) { stopWatching(); startWatching(); } }
+
+  const observer = new MutationObserver(() => {
+    if (CONFIG.autoCheck) scanOnce();
+    if (CONFIG.autoHide) scanOnce();
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+
+  // ─── GUI ────────────────────────────────────────────────────────────────────
+  const gui = document.createElement("div");
+  gui.style.cssText = `
+    position: fixed; top: 120px; right: 40px; width: 360px;
+    background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+    color: #e0e0e0; font-family: 'Segoe UI', Inter, Arial, sans-serif;
+    border-radius: 16px;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.8), 0 0 40px rgba(255,107,107,0.2);
+    z-index: 999999; border: 1px solid rgba(255,107,107,0.3);
+    user-select: none; transition: all 0.3s ease;
+  `;
+
+  gui.innerHTML = `
+    <style>
+      .ab-btn {
+        background: linear-gradient(135deg, #ff6b6b 0%, #ee5a6f 100%);
+        color: white; border: none; padding: 10px 16px;
+        border-radius: 8px; font-weight: 600; cursor: pointer;
+        transition: all 0.3s ease; font-size: 13px;
+      }
+      .ab-btn:hover { transform: translateY(-2px); box-shadow: 0 8px 20px rgba(255,107,107,0.4); }
+      .ab-btn.sec { background: linear-gradient(135deg, #444 0%, #333 100%); }
+      .ab-btn.sec:hover { box-shadow: 0 8px 20px rgba(0,0,0,0.4); }
+      @keyframes pulse {
+        0%,100% { box-shadow: 0 0 0 0 rgba(255,107,107,0.4); }
+        50% { box-shadow: 0 0 0 8px rgba(255,107,107,0); }
+      }
+      .ab-tab { flex:1; padding:12px; border:none; background:transparent; color:#888;
+        cursor:pointer; font-weight:600; border-bottom:3px solid transparent;
+        transition:all 0.3s; font-size:13px; }
+      .ab-tab.active { color:#ff6b6b; border-bottom-color:#ff6b6b; }
+      .ab-tab:hover { color:#e0e0e0; }
+      .ab-lbl { display:block; margin-bottom:12px; font-size:13px; color:#b0b0b0; }
+      .ab-lbl input[type=checkbox],
+      .ab-lbl input[type=number] { margin-right:8px; cursor:pointer; accent-color:#ff6b6b; }
+      .ab-lbl input[type=number] {
+        background:#0f3460; border:1px solid rgba(255,107,107,0.3);
+        color:#e0e0e0; padding:6px 8px; border-radius:6px; font-size:13px;
+      }
+      .ab-item { padding:12px; border-radius:8px; margin-bottom:8px;
+        background:rgba(255,107,107,0.05); transition:all 0.2s;
+        border-bottom:1px solid rgba(255,255,255,0.05); }
+      .ab-item:hover { background:rgba(255,107,107,0.1); transform:translateX(-4px); }
+      .ab-name { font-weight:700; color:#ff6b6b; margin-bottom:6px; font-size:14px;
+        display:flex; align-items:center; justify-content:space-between; }
+      .ab-meta { font-size:12px; color:#888; line-height:1.6; }
+      .ab-show { font-size:11px; padding:3px 8px; border-radius:4px;
+        border:1px solid rgba(255,107,107,0.4); background:transparent;
+        color:#ff6b6b; cursor:pointer; transition:all 0.2s; }
+      .ab-show:hover { background:rgba(255,107,107,0.2); }
+    </style>
+
+    <div id="hdr" style="padding:16px; font-weight:700; font-size:16px; cursor:move;
+      background:linear-gradient(135deg,rgba(255,107,107,0.1) 0%,transparent 100%);
+      border-bottom:1px solid rgba(255,107,107,0.2);
+      display:flex; align-items:center; gap:8px; user-select:none;">
+      🛡️ Anti Friend Botter
+    </div>
+
+    <div style="display:flex; border-bottom:1px solid rgba(255,107,107,0.2);">
+      <button class="ab-tab active" data-tab="settings">⚙️ Settings</button>
+      <button class="ab-tab" data-tab="hidden">👻 Hidden</button>
+    </div>
+
+    <div id="settings" class="tabc" style="padding:16px;">
+      <label class="ab-lbl" style="background:rgba(255,107,107,0.1); padding:8px; border-radius:6px; margin-bottom:16px;">
+        <input type="checkbox" id="autohide"> ⚡ Auto Hide (Aggressive)
+      </label>
+      <label class="ab-lbl">
+        <input type="checkbox" id="watching"> 🔴 Always Watching
+      </label>
+      <label class="ab-lbl">
+        Scan Speed (ms)
+        <input type="number" id="scanspeed" value="3000" min="500" max="30000" step="500" style="width:80px; margin-left:6px;">
+      </label>
+      <label class="ab-lbl">
+        <input type="checkbox" id="auto"> Auto Check on Page Updates
+      </label>
+      <label class="ab-lbl">
+        Max Account Age (days)
+        <input type="number" id="age" value="1" min="0" style="width:70px; margin-left:6px;">
+      </label>
+      <label class="ab-lbl">
+        <input type="checkbox" id="zero" checked> Hide Accounts with 0 Friends
+      </label>
+      <div style="display:flex; gap:8px; margin-top:12px;">
+        <button class="ab-btn" id="scan" style="flex:1;">🔍 Scan Now</button>
+        <button class="ab-btn sec" id="showall" style="flex:1;">👁️ Show All</button>
+      </div>
+      <div id="status" style="margin-top:12px; padding:8px; border-radius:8px;
+        text-align:center; font-size:12px; color:#888; background:rgba(255,255,255,0.03);">
+        ⏸️ Watching: Off
+      </div>
+    </div>
+
+    <div id="hidden" class="tabc" style="display:none; max-height:320px; overflow-y:auto; padding:12px;"></div>
+  `;
+
+  document.body.appendChild(gui);
+
+  gui.querySelectorAll(".ab-tab").forEach(btn => {
+    btn.onclick = () => {
+      gui.querySelectorAll(".ab-tab").forEach(b => b.classList.remove("active"));
+      gui.querySelectorAll(".tabc").forEach(t => t.style.display = "none");
+      btn.classList.add("active");
+      gui.querySelector("#" + btn.dataset.tab).style.display = "block";
+    };
+  });
+
+  gui.querySelector("#auto").onchange = e => CONFIG.autoCheck = e.target.checked;
+  gui.querySelector("#age").oninput = e => CONFIG.maxAgeDays = +e.target.value;
+  gui.querySelector("#zero").onchange = e => CONFIG.declineZeroFriends = e.target.checked;
+  gui.querySelector("#scan").onclick = scanOnce;
+  gui.querySelector("#showall").onclick = () => {
+    [...hiddenElements.keys()].forEach(id => showUser(id));
+    updateHiddenTab();
+  };
+
+  gui.querySelector("#autohide").onchange = e => {
+    CONFIG.autoHide = e.target.checked;
+    const statusEl = gui.querySelector("#status");
+    if (CONFIG.autoHide) {
+      previousUserIds = [];
+      CONFIG.alwaysWatching = true;
+      CONFIG.scanIntervalMs = 500;
+      gui.querySelector("#watching").checked = true;
+      gui.querySelector("#scanspeed").value = 500;
+      startWatching();
+      statusEl.innerHTML = "⚡ Auto Hide: <span style='color:#ff6b6b;font-weight:600;'>AGGRESSIVE</span><br><span style='font-size:11px;color:#666;'>Instant detection...</span>";
+      statusEl.style.background = "rgba(255,107,107,0.2)";
+      statusEl.style.animation = "pulse 0.8s infinite";
+    } else {
+      previousUserIds = [];
+      CONFIG.alwaysWatching = false;
+      gui.querySelector("#watching").checked = false;
+      stopWatching();
+      statusEl.innerHTML = "⏸️ Watching: <span style='color:#666;'>OFF</span>";
+      statusEl.style.background = "rgba(255,255,255,0.03)";
+      statusEl.style.animation = "none";
+    }
+  };
+
+  gui.querySelector("#scanspeed").oninput = e => {
+    if (CONFIG.autoHide) { e.target.value = 500; return; }
+    CONFIG.scanIntervalMs = +e.target.value;
+    restartWatching();
+  };
+
+  gui.querySelector("#watching").onchange = e => {
+    if (CONFIG.autoHide) { e.target.checked = true; return; }
+    CONFIG.alwaysWatching = e.target.checked;
+    const statusEl = gui.querySelector("#status");
+    if (CONFIG.alwaysWatching) {
+      startWatching();
+      const s = (CONFIG.scanIntervalMs / 1000).toFixed(1);
+      statusEl.innerHTML = `🔴 Watching: <span style='color:#ff6b6b;font-weight:600;'>ON</span><br><span style='font-size:11px;color:#666;'>Every ${s}s</span>`;
+      statusEl.style.background = "rgba(255,107,107,0.15)";
+      statusEl.style.animation = "pulse 2s infinite";
+    } else {
+      stopWatching();
+      statusEl.innerHTML = "⏸️ Watching: <span style='color:#666;'>OFF</span>";
+      statusEl.style.background = "rgba(255,255,255,0.03)";
+      statusEl.style.animation = "none";
+    }
+  };
+
+  function updateHiddenTab() {
+    const box = gui.querySelector("#hidden");
+    box.innerHTML = hiddenLog.length === 0
+      ? '<div style="text-align:center;padding:20px;color:#666;">No hidden bots yet</div>'
+      : hiddenLog.map(d => `
+        <div class="ab-item">
+          <div class="ab-name">
+            <span>${d.name}${d.hiddenCount > 1 ? `<span style="font-size:11px;color:#ff9999;margin-left:8px;">(×${d.hiddenCount})</span>` : ''}</span>
+            <button class="ab-show" onclick="window.__AB_SHOW__('${d.id}')">Show</button>
+          </div>
+          <div class="ab-meta">📅 ${d.ageDays.toFixed(2)}d | 👥 ${d.friends} friends | 🕐 ${d.time}</div>
+        </div>`).join("");
+  }
+
+  window.__AB_SHOW__ = id => { showUser(id); };
+
+  function updateWatchingStatus() {
+    const statusEl = gui.querySelector("#status");
+    if (CONFIG.autoHide) {
+      statusEl.innerHTML = `⚡ Auto Hide: <span style='color:#ff6b6b;font-weight:600;'>ACTIVE</span><br><span style='font-size:11px;color:#888;'>Last: ${lastScanCount > 0 ? lastScanCount + ' bot(s)' : 'waiting...'}</span>`;
+    } else if (CONFIG.alwaysWatching) {
+      const s = (CONFIG.scanIntervalMs / 1000).toFixed(1);
+      statusEl.innerHTML = `🔴 Watching: <span style='color:#ff6b6b;font-weight:600;'>ON</span> (${s}s)<br><span style='font-size:11px;color:#888;'>Last: ${lastScanCount > 0 ? 'Hidden ' + lastScanCount : 'No bots'}</span>`;
+    }
+  }
+
+  // Drag
+  let isDragging = false, offsetX = 0, offsetY = 0;
+  gui.onmousedown = e => {
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'BUTTON') return;
+    if (e.target.closest('.tabc')) return;
+    isDragging = true;
+    offsetX = e.clientX - gui.offsetLeft;
+    offsetY = e.clientY - gui.offsetTop;
+    gui.style.cursor = 'grabbing';
+  };
+  document.onmousemove = e => {
+    if (!isDragging) return;
+    gui.style.left = (e.clientX - offsetX) + 'px';
+    gui.style.top = (e.clientY - offsetY) + 'px';
+  };
+  document.onmouseup = () => { isDragging = false; gui.style.cursor = 'grab'; };
+  gui.style.cursor = 'grab';
+
+  console.log("🛡️ Anti Friend Botter loaded (Hide Mode - Connections Edition)");
+})();
